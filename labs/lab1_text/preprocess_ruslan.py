@@ -13,6 +13,16 @@ rows it will equal the second, and that is expected — punctuation cleanup chan
 Run from the lab directory::
 
     python preprocess_ruslan.py
+
+    В README формулировка такая: 5. Отфильтруйте корпус
+
+Примените полученные два класса (сначала нормализатор, потом фильтр) для того, 
+чтобы очистить исходный файл с метаданными, удалив все "плохие" файлы и сохранив очищенную версию текста в новой колонке.
+`id | raw text` => `id | raw text | normalized text`
+**Важно!** При очистке текста основное правило -- соответствие аудио. Поэтому ни в коем случае нельзя добавлять слова, 
+если их не было на аудио, или раскрывать сокращения (если диктор сказал прим. автора -- так и должно быть!)
+**Результат этапа:** Нормализованный файл метаданных RUSLAN `data/metadata_RUSLAN_22200_normalized.csv`
+
 """
 
 import csv
@@ -31,8 +41,8 @@ CSV_KWARGS = {"sep": "|", "quoting": csv.QUOTE_NONE}
 
 
 if __name__ == "__main__":
-    text_filter = TextFilter()
     normalizer = TextNormalizer()
+    text_filter = TextFilter()
 
     raw = pd.read_csv(INPUT_PATH, names=["id", "raw"], **CSV_KWARGS)
 

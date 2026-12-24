@@ -25,6 +25,7 @@ but the required path never calls it.
 """
 import json
 import re
+import sys
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -32,23 +33,29 @@ from pathlib import Path
 
 import numpy as np
 
+LABS_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(LABS_ROOT / 'lab1_text'))
+sys.path.insert(0, str(LABS_ROOT / 'lab2_pauses'))
+sys.path.insert(0, str(LABS_ROOT / 'lab3_g2p'))
+
+from text_normalizer import TextNormalizer
+from pause_predictor import PausePredictor
+from g2p import G2P, build_lexicon, load_tokens, load_mfa_dict
+
 SIL = '<SIL>'
 SAMPLE_RATE = 22050
 VOCODER_SOURCE = 'speechbrain/tts-hifigan-libritts-22050Hz'
 
-# Extra task 1 only. `type="normal"` forces a pause the predictor would not place,
-# `type="none"` suppresses one it would.
 MARKUP_RE = re.compile(r'<pause\s+type\s*=\s*"(normal|none)"\s*/?>')
 FORCE, SUPPRESS = 'normal', 'none'
+
+STRIP_PUNCT_RE = re.compile(r'[^\w\-а-яёА-ЯЁ]', re.UNICODE)
+CYRILLIC_WORD_RE = re.compile(r'^[а-яё]+$')
 
 
 @dataclass
 class Timings:
-    """Wall clock per stage, and the real-time factor of the whole call.
-
-    RTF = synthesis time / audio duration. Below 1.0 means faster than real time: at
-    RTF 2.0 a ten-second phrase takes twenty seconds to produce.
-    """
+    """Wall clock per stage, and the real-time factor of the whole call."""
     stages: dict[str, float] = field(default_factory=dict)
     audio_seconds: float = 0.0
 
@@ -69,32 +76,14 @@ class Timings:
 
 
 def strip_markup(text: str) -> tuple[str, dict[int, str]]:
-    """Pull pause-control tags out of the text. **Extra task 1 only.**
-
-    Call this *before* the normalizer, not after: lab 1 lists `<` and `>` among the
-    characters to reject, so a normalizer handed `<pause type="none">` would throw the
-    instruction away. Real engines parse SSML before text normalization for the same
-    reason.
-
-    A tag becomes a **space**, not nothing. `одно<pause type="normal">потом` would
-    otherwise collapse to `однопотом` — one word instead of two — and every pause index
-    after it would be off by one.
-
-    Args:
-        text: Raw input, possibly containing `<pause type="normal">` or `type="none"`.
-
-    Returns:
-        The text with tags replaced by spaces, and `{token_index: 'normal' | 'none'}`
-        where `token_index` is the **0-based index of the token the tag follows**. A tag
-        before the first word has nothing to attach to and is dropped.
-    """
+    """Pull pause-control tags out of the text."""
     requests: dict[int, str] = {}
     out: list[str] = []
     cursor = 0
     for match in MARKUP_RE.finditer(text):
         out.append(text[cursor:match.start()])
         n_words = len(re.findall(r'\w+', ''.join(out)))
-        if n_words:                                   # a tag before any word has no anchor
+        if n_words:
             requests[n_words - 1] = match.group(1)
         out.append(' ')
         cursor = match.end()
@@ -107,22 +96,11 @@ def lookup_key(word: str) -> str:
     word = unicodedata.normalize('NFC', word).lower()
     return unicodedata.normalize('NFC',
                                  ''.join(c for c in unicodedata.normalize('NFD', word)
-                                         if c != '́'))
+                                         if c != '\u0301'))
 
 
 class TTSPipeline:
-    """Text in, waveform out.
-
-    Models load once in `__init__`, never per call. That is not tidiness: loading
-    FastSpeech2 and HiFi-GAN takes seconds, and doing it per request puts the RTF far above
-    1 no matter how fast the model is.
-
-    Args:
-        run_dir: A lab 4 run directory holding `config.json` and `best_model_*.pth`.
-        device: `'cuda'` or `'cpu'`. RTF differs by roughly an order of magnitude.
-        vocoder_source: SpeechBrain HiFi-GAN to use; the default matches the audio config
-            every lab has been using.
-    """
+    """Text in, waveform out."""
 
     def __init__(self, run_dir: str | Path, device: str = 'cuda',
                  vocoder_source: str = VOCODER_SOURCE) -> None:
@@ -139,12 +117,17 @@ class TTSPipeline:
         config_path = next(run_dir.rglob('config.json'))
         checkpoint = sorted(run_dir.rglob('best_model*.pth'))[-1]
 
+        self.normalizer = TextNormalizer()
+        self.pause_predictor = PausePredictor()
+
+        tokens_csv = LABS_ROOT / 'lab3_g2p' / 'data' / 'tokens_phones.csv'
+        mfa_dict_path = LABS_ROOT / 'lab3_g2p' / 'data' / 'russian_mfa.dict'
+        tokens_df = load_tokens(str(tokens_csv))
+        lexicon = build_lexicon(tokens_df[tokens_df.set == 'train'])
+        mfa_dict = load_mfa_dict(str(mfa_dict_path))
+        self.g2p = G2P(lexicon=lexicon, mfa_dict=mfa_dict)
+
         config = load_config(str(config_path))
-        # `load_config` cannot deserialize a list phone inventory: coqpit decides the
-        # `characters` field should be a str, fails, and silently substitutes None, leaving
-        # the tokenizer on coqui's default Latin set with no error. Rebuild it from the raw
-        # JSON — of the checkpoint, so the vocabulary stays tied to these weights rather
-        # than to whatever common/phones_mfa.txt says today.
         with open(config_path, encoding='utf-8') as fh:
             config.characters = CharactersConfig(**json.load(fh)['characters'])
 
@@ -163,42 +146,84 @@ class TTSPipeline:
 
     # ---------------------------------------------------------------- front end (yours)
     def normalize(self, text: str) -> str:
-        """Normalize the input. **TODO: your lab 1 normalizer.**"""
-        raise NotImplementedError('lab 1 normalizer')
+        """Normalize the input using lab 1 TextNormalizer."""
+        # Превращаем переносы строк (включая литерал \n) в паузу-запятую, если нет знака препинания
+        text = text.replace('\\n', '\n')
+        text = re.sub(r'([а-яёА-ЯЁa-zA-Z0-9])\s*\n+\s*', r'\1, ', text)
+        text = text.replace('\n', ' ')
+
+        text = text.replace('‹', ' ').replace('›', ' ')
+        text = re.sub(r'[+=/:]+', ' ', text)
+        return self.normalizer.normalize(text)
+
 
     def tokenize(self, text: str) -> list[str]:
-        """Split into tokens carrying their trailing punctuation. **TODO: your lab 2.**
-
-        The pause predictor was trained on `label_raw`, so the tokens here must have the
-        same shape: a word plus the punctuation up to the next word.
-        """
-        raise NotImplementedError('lab 2 tokenizer')
+        """Split into tokens carrying their trailing punctuation for PausePredictor."""
+        raw_parts = text.split()
+        tokens: list[str] = []
+        for part in raw_parts:
+            if not re.search(r'[A-Za-zА-Яа-яЁё0-9]', part):
+                if tokens:
+                    tokens[-1] += ',' if part in ('--', '—', '–') else part
+                continue
+            tokens.append(part)
+        return tokens
 
     def insert_pauses(self, tokens: list[str],
                       requests: dict[int, str] | None = None) -> list[str]:
-        """Return the token sequence with `<SIL>` where a pause belongs. **TODO: lab 2.**
+        """Return token sequence with `<SIL>` where a pause belongs + optional markup overrides."""
+        if not tokens:
+            return []
 
-        `requests` is empty on the required path. For extra task 1 it carries the output of
-        :func:`strip_markup`: `'normal'` forces a `<SIL>` after that token, `'none'`
-        suppresses one.
-        """
-        raise NotImplementedError('lab 2 pause predictor')
+        is_pause, _ = self.pause_predictor.predict(tokens)
+        is_pause = [bool(p) for p in is_pause]
+
+        if requests:
+            for idx, action in requests.items():
+                if 0 <= idx < len(is_pause):
+                    if action == FORCE:
+                        is_pause[idx] = True
+                    elif action == SUPPRESS:
+                        is_pause[idx] = False
+
+        out: list[str] = []
+        for token, put_sil in zip(tokens, is_pause):
+            out.append(token)
+            if put_sil:
+                out.append(SIL)
+        return out
 
     def to_phones(self, tokens: list[str]) -> list[str]:
-        """Token sequence to flat phone sequence. **TODO: your lab 3.**
+        """Token sequence to flat phone sequence, passing `<SIL>` through."""
+        clean_words: list[str] = []
+        for tok in tokens:
+            if tok == SIL:
+                clean_words.append(SIL)
+                continue
+            key = lookup_key(tok)
+            key = STRIP_PUNCT_RE.sub('', key).strip('-')
+            if not key:
+                continue
+            for sub in key.split('-'):
+                sub = sub.strip()
+                if sub and CYRILLIC_WORD_RE.match(sub):
+                    clean_words.append(sub)
 
-        `<SIL>` maps to itself. Every output phone must be in `common/phones_mfa.txt`;
-        anything else becomes an unknown token in the acoustic model and is not reported.
-        """
-        raise NotImplementedError('lab 3 G2P')
+        if not clean_words:
+            return []
 
-    # ------------------------------------------------------------- back end (provided)
+        transcribed = self.g2p.transcribe(clean_words)
+
+        flat_phones: list[str] = []
+        for ph_list in transcribed:
+            for p in ph_list:
+                p_nfc = unicodedata.normalize('NFC', p)
+                if p_nfc in self.phone_set:
+                    flat_phones.append(p_nfc)
+        return flat_phones
+
     def mel(self, phones: list[str]) -> np.ndarray:
-        """Phone sequence to mel spectrogram `[n_mels, T]`.
-
-        The phones go in space-separated because that is what
-        `multicharacter_phoneme_cleaners` splits on.
-        """
+        """Phone sequence to mel spectrogram `[n_mels, T]`."""
         import torch
         unknown = [p for p in phones if p not in self.phone_set]
         if unknown:
@@ -215,42 +240,69 @@ class TTSPipeline:
             wav = self.vocoder.decode_batch(torch.tensor(mel).to(self.device))
         return wav.squeeze().cpu().numpy()
 
-    # ----------------------------------------------------------------------- the whole
-    def __call__(self, text: str, markup: bool = False) -> tuple[np.ndarray, Timings]:
-        """Synthesize one input, timing every stage.
-
-        Empty or whitespace-only input returns an empty waveform rather than raising: a
-        service that crashes on a blank request is not a service.
-
-        Args:
-            text: The input.
-            markup: Parse `<pause type=...>` tags before normalizing. Off by default —
-                extra task 1.
-        """
-        timings = Timings()
-
+    def _synthesize_chunk(self, text: str, requests: dict[int, str],
+                          timings: Timings) -> np.ndarray:
+        """Синтез одного предложения / чанка с накоплением таймингов по этапам."""
         def timed(name, fn, *args):
             start = time.perf_counter()
             result = fn(*args)
-            timings.stages[name] = time.perf_counter() - start
+            timings.stages[name] = timings.stages.get(name, 0.0) + (time.perf_counter() - start)
             return result
-
-        text = unicodedata.normalize('NFC', str(text or ''))
-        requests: dict[int, str] = {}
-        if markup:
-            text, requests = timed('markup', strip_markup, text)
-        if not text.strip():
-            return np.zeros(0, dtype=np.float32), timings
 
         normalized = timed('normalize', self.normalize, text)
         tokens = timed('tokenize', self.tokenize, normalized)
         with_pauses = timed('pauses', self.insert_pauses, tokens, requests)
         phones = timed('g2p', self.to_phones, with_pauses)
         if not phones:
-            return np.zeros(0, dtype=np.float32), timings
+            return np.zeros(0, dtype=np.float32)
 
         mel = timed('acoustic', self.mel, phones)
-        wav = timed('vocoder', self.vocode, mel)
+        return timed('vocoder', self.vocode, mel)
+
+    def __call__(self, text: str, markup: bool = False) -> tuple[np.ndarray, Timings]:
+        """Synthesize one input (automatically splitting long multi-sentence texts)."""
+        timings = Timings()
+
+        text = unicodedata.normalize('NFC', str(text or ''))
+        requests: dict[int, str] = {}
+        if markup:
+            start = time.perf_counter()
+            text, requests = strip_markup(text)
+            timings.stages['markup'] = time.perf_counter() - start
+        if not text.strip():
+            return np.zeros(0, dtype=np.float32), timings
+
+        # Если тегов разметки нет и текст длинный (> 250 символов), делим по границам предложений,
+        # чтобы не превышать лимит PositionalEncoding (5000 кадров) в декодере FastSpeech2
+        if not requests and len(text) > 250:
+            chunks = [c.strip() for c in re.split(r'(?<=[.!?…])\s+', text) if c.strip()]
+            # Если внутри одного предложения всё ещё > 300 символов (как в eval_09),
+            # дополнительно делим по тире / точке с запятой / запятым
+            final_chunks: list[str] = []
+            for ch in chunks:
+                if len(ch) > 300:
+                    sub_parts = [s.strip() for s in re.split(r'(?:--+|—|;)\s*', ch) if s.strip()]
+                    final_chunks.extend(sub_parts)
+                else:
+                    final_chunks.append(ch)
+        else:
+            final_chunks = [text]
+
+        wav_parts: list[np.ndarray] = []
+        pause_between = np.zeros(int(0.25 * SAMPLE_RATE), dtype=np.float32)
+
+        for idx, chunk in enumerate(final_chunks):
+            chunk_req = requests if idx == 0 else {}
+            chunk_wav = self._synthesize_chunk(chunk, chunk_req, timings)
+            if len(chunk_wav) > 0:
+                if wav_parts:
+                    wav_parts.append(pause_between)
+                wav_parts.append(chunk_wav)
+
+        if not wav_parts:
+            return np.zeros(0, dtype=np.float32), timings
+
+        wav = np.concatenate(wav_parts)
         timings.audio_seconds = len(wav) / SAMPLE_RATE
         return wav, timings
 

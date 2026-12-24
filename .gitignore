@@ -19,3 +19,4 @@ data/oovs_found.txt
 data/oovs_mfa_g2p_3_1_0.txt
 labs/lab3_g2p/data/russian_mfa.dict
 models/
+labs/lab5_service/pretrained_models/

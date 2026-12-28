@@ -272,19 +272,22 @@ class TTSPipeline:
         if not text.strip():
             return np.zeros(0, dtype=np.float32), timings
 
-        # Если тегов разметки нет и текст длинный (> 250 символов), делим по границам предложений,
-        # чтобы не превышать лимит PositionalEncoding (5000 кадров) в декодере FastSpeech2
-        if not requests and len(text) > 250:
-            chunks = [c.strip() for c in re.split(r'(?<=[.!?…])\s+', text) if c.strip()]
-            # Если внутри одного предложения всё ещё > 300 символов (как в eval_09),
-            # дополнительно делим по тире / точке с запятой / запятым
+        # Если тегов разметки пауз нет, делим по переносам строк \n (для стихов и списков),
+        # а длинные фрагменты (> 250 символов) дополнительно делим по концам предложений и тире
+        if not requests and ('\n' in text or '\\n' in text or len(text) > 250):
+            text_clean = text.replace('\\n', '\n')
+            lines = [line.strip() for line in text_clean.splitlines() if line.strip()]
             final_chunks: list[str] = []
-            for ch in chunks:
-                if len(ch) > 300:
-                    sub_parts = [s.strip() for s in re.split(r'(?:--+|—|;)\s*', ch) if s.strip()]
-                    final_chunks.extend(sub_parts)
+            for line in lines:
+                if len(line) > 250:
+                    sents = [c.strip() for c in re.split(r'(?<=[.!?…])\s+', line) if c.strip()]
+                    for ch in sents:
+                        if len(ch) > 300:
+                            final_chunks.extend([s.strip() for s in re.split(r'(?:--+|—|;)\s*', ch) if s.strip()])
+                        else:
+                            final_chunks.append(ch)
                 else:
-                    final_chunks.append(ch)
+                    final_chunks.append(line)
         else:
             final_chunks = [text]
 
